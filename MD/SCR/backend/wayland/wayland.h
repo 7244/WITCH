@@ -310,6 +310,23 @@ static void cleanup_resources(DBusMessage* reply, DBusConnection* conn, DBusMess
   }
 }
 
+// set from another thread to give up waiting for the share dialog (the app closes, the share was stopped)
+static volatile int MD_SCR_portal_cancel = 0;
+static inline void MD_SCR_cancel_portal(void) { MD_SCR_portal_cancel = 1; }
+#define MD_SCR_HAS_CANCEL_PORTAL
+
+// closes the portal session, and with it a share dialog that is still open: the connection is the shared session bus,
+// which stays open, so without this a dialog that was given up on stays on screen and the next try adds another
+static void portal_close_session(DBusConnection* conn) {
+  if (!conn || !portal_state.session_handle) return;
+  DBusMessage* close_msg = dbus_message_new_method_call("org.freedesktop.portal.Desktop",
+    portal_state.session_handle, "org.freedesktop.portal.Session", "Close");
+  if (!close_msg) return;
+  dbus_connection_send(conn, close_msg, NULL);
+  dbus_connection_flush(conn);
+  dbus_message_unref(close_msg);
+}
+
 static int portal_request_screenshare(MD_SCR_t* scr) {
   DBusConnection* conn = NULL;
   DBusMessage* msg = NULL;
@@ -322,6 +339,7 @@ static int portal_request_screenshare(MD_SCR_t* scr) {
   char select_token[256];
 
   memset(&portal_state, 0, sizeof(portal_state));
+  MD_SCR_portal_cancel = 0;
 
   long timestamp = time(NULL);
   pid_t pid = getpid();
@@ -648,15 +666,18 @@ static int portal_request_screenshare(MD_SCR_t* scr) {
   printf("Waiting for Start response...\n");
 #endif
 
-  timeout = 15000;
-  while (!portal_state.start_done && !portal_state.failed && timeout > 0) {
+  // Start answers when the user has picked in the share dialog: give them time, 15 s ran out while they chose
+  timeout = 180000;
+  while (!portal_state.start_done && !portal_state.failed && !MD_SCR_portal_cancel && timeout > 0) {
     dbus_connection_read_write_dispatch(conn, 100);
     timeout -= 100;
     usleep(100000);
   }
 
   if (!portal_state.start_done || portal_state.failed) {
-    printf("Start failed or timed out\n");
+    printf(portal_state.failed ? "Start failed or the share dialog was cancelled\n" :
+      MD_SCR_portal_cancel ? "Start given up: the share was stopped\n" : "Start timed out: nothing was picked in the share dialog\n");
+    portal_close_session(conn);
     cleanup_resources(reply, conn, msg, &error);
     return -1;
   }
