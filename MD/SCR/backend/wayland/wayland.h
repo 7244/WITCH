@@ -32,6 +32,28 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/type-info.h>
 #include <spa/debug/types.h>
+#include <spa/param/buffers.h>
+#include <spa/pod/builder.h>
+#include <poll.h>
+
+#ifndef DRM_FORMAT_MOD_INVALID
+  #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#endif
+
+// GPU frames (DMA-BUF): the desktop copies its picture into a buffer on the graphics card, and the program reads
+// that one. Without it GNOME copies every frame from the card into memory itself, on the thread that draws the whole
+// desktop, and everything on the screen slows down while sharing (a 163 fps window drew 45). The reader is the
+// program's (fan reads the buffer with Vulkan); set before MD_SCR_open. Without one, frames come through memory
+typedef struct {
+  // the DRM modifiers (memory layouts) the reader can import a B8G8R8A8 picture in, at most max. 0: none
+  int (*modifiers)(uint64_t* out, int max);
+  // copies the picture in the buffer into dst, 1 when done
+  int (*read)(int fd, uint32_t offset, uint32_t stride, uint64_t modifier, uint32_t width, uint32_t height,
+    uint8_t* dst, uint32_t dst_stride);
+  // the stream's buffers changed or the capture closed: imported buffers are let go
+  void (*reset)(void);
+} MD_SCR_dmabuf_reader_t;
+static MD_SCR_dmabuf_reader_t MD_SCR_dmabuf_reader = { 0 };
 
 typedef struct {
   struct pw_loop* loop;
@@ -48,6 +70,19 @@ typedef struct {
   int frame_ready;
   int capture_failed;
   int connected;
+  // GPU frames (MD_SCR_dmabuf_reader_t): asked for on GNOME when the reader can import some layout
+  int is_gnome;
+  uint64_t modifiers[32];
+  int n_modifiers;
+  int dmabuf;            // the agreed format is a GPU buffer
+  uint64_t modifier;     // its layout
+  int fixed;             // the layout was picked (fixed_modifier), asked for alone
+  uint64_t fixed_modifier;
+  int dmabuf_off;        // gave up on GPU frames, memory from here on
+  int dmabuf_frames;     // read fine
+  int dmabuf_failures;   // reads in a row that failed
+  int dmabuf_empty_reads;
+  int renegotiate;       // set in a callback, done in MD_SCR_read
 } pipewire_ctx_t;
 
 typedef struct {
@@ -697,6 +732,10 @@ static int portal_request_screenshare(MD_SCR_t* scr) {
 }
 
 // Universal PipeWire implementation - works for both GNOME, COSMIC and SWAY
+// GPU frame formats and giving up on them, defined further down
+static uint32_t md_scr_gnome_formats(pipewire_ctx_t* ctx, struct spa_pod_builder* b, const struct spa_pod** params);
+static void md_scr_stop_dmabuf(pipewire_ctx_t* ctx, const char* why);
+
 static void on_stream_param_changed(void* data, uint32_t id, const struct spa_pod* param) {
   pipewire_ctx_t* ctx = (pipewire_ctx_t*)data;
   
@@ -741,6 +780,28 @@ static void on_stream_param_changed(void* data, uint32_t id, const struct spa_po
     return;
   }
 
+  // a GPU buffer when the agreed format has a layout (modifier). GNOME leaves DONT_FIXATE on a list it can use: the
+  // first of it is picked and asked for alone, the next call has the final format
+  const struct spa_pod_prop* modifier_prop = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+  if (modifier_prop && !ctx->dmabuf_off && ctx->n_modifiers > 0) {
+    if (modifier_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) {
+      uint32_t n_values = 0, choice = 0;
+      const struct spa_pod* values = spa_pod_get_values(&modifier_prop->value, &n_values, &choice);
+      if (values && values->type == SPA_TYPE_Long && n_values > 0) {
+        const int64_t* list = (const int64_t*)SPA_POD_BODY_CONST(values);
+        // a choice's first value is its default, the list starts after it
+        ctx->fixed_modifier = (uint64_t)list[n_values > 1 ? 1 : 0];
+        ctx->fixed = 1;
+        const struct spa_pod* params[4];
+        uint8_t buffer[8192];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+        uint32_t n = md_scr_gnome_formats(ctx, &b, params);
+        pw_stream_update_params(ctx->stream, params, n);
+        return;
+      }
+    }
+  }
+
   ctx->width = format.info.raw.size.width;
   ctx->height = format.info.raw.size.height;
   ctx->stride = SPA_ROUND_UP_N(format.info.raw.size.width * 4, 4);
@@ -776,6 +837,28 @@ static void on_stream_param_changed(void* data, uint32_t id, const struct spa_po
   printf("PipeWire frame rate: %u/%u, max %u/%u\n",
     format.info.raw.framerate.num, format.info.raw.framerate.denom,
     format.info.raw.max_framerate.num, format.info.raw.max_framerate.denom);
+
+  if (MD_SCR_dmabuf_reader.reset) {
+    MD_SCR_dmabuf_reader.reset();
+  }
+  ctx->dmabuf = modifier_prop && !ctx->dmabuf_off && ctx->n_modifiers > 0;
+  ctx->modifier = ctx->dmabuf ? format.info.raw.modifier : DRM_FORMAT_MOD_INVALID;
+  ctx->dmabuf_failures = 0;
+  ctx->dmabuf_empty_reads = 0;
+  if (ctx->dmabuf || (ctx->is_gnome && ctx->n_modifiers > 0)) {
+    // GPU buffers for a GPU format, without this GNOME sends memory ones. Memory ones again after giving up on GPU
+    // frames (the GPU kind asked for before stays otherwise)
+    uint8_t buffer[256];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+    int types = ctx->dmabuf ? (1 << SPA_DATA_DmaBuf) : ((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+    const struct spa_pod* buffers = (const struct spa_pod*)spa_pod_builder_add_object(&b,
+      SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+      SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(types));
+    pw_stream_update_params(ctx->stream, &buffers, 1);
+    if (ctx->dmabuf) {
+      printf("capture: the desktop sends GPU frames (DMA-BUF, layout 0x%llx)\n", (unsigned long long)ctx->modifier);
+    }
+  }
 
   if (ctx->frame_data) {
     free(ctx->frame_data);
@@ -847,6 +930,33 @@ static void on_stream_process(void* data) {
   // frame-rate limit). Copying it as a whole frame gave a black (all zero) one, the encoder took it as the newest
   // and the stream flickered. It goes back to the compositor, and the read waits for the next real frame
   if (buf->datas[0].chunk && (chunk_size == 0 || (buf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))) {
+    pw_stream_queue_buffer(ctx->stream, b);
+    return;
+  }
+
+  // GPU frame: read by the program's reader (Vulkan) on this thread, GNOME only blits into it
+  if (ctx->dmabuf && buf->datas[0].type == SPA_DATA_DmaBuf) {
+    int ok = 0;
+    if (ctx->frame_data && MD_SCR_dmabuf_reader.read && buf->datas[0].fd >= 0) {
+      uint32_t offset = buf->datas[0].chunk ? buf->datas[0].chunk->offset : 0;
+      int32_t stride = buf->datas[0].chunk ? buf->datas[0].chunk->stride : 0;
+      if (stride <= 0) {
+        stride = (int32_t)(ctx->width * 4);
+      }
+      ok = MD_SCR_dmabuf_reader.read((int)buf->datas[0].fd, offset, (uint32_t)stride, ctx->modifier, ctx->width,
+        ctx->height, ctx->frame_data, ctx->stride);
+    }
+    if (ok) {
+      if (ctx->dmabuf_frames == 0) {
+        printf("capture: reading GPU frames works, the desktop no longer copies them into memory\n");
+      }
+      ctx->dmabuf_frames++;
+      ctx->dmabuf_failures = 0;
+      ctx->frame_ready = 1;
+    }
+    else if (++ctx->dmabuf_failures >= 3) {
+      md_scr_stop_dmabuf(ctx, "the frames could not be read");
+    }
     pw_stream_queue_buffer(ctx->stream, b);
     return;
   }
@@ -1008,6 +1118,86 @@ static const char* detect_desktop_environment() {
   return "Unknown";
 }
 
+// One format GNOME may pick. GNOME sends a frame only when 1/maxFramerate has passed since the last one, and offers
+// 0..60 (GNOME 50). 60 lets only some paints through: every second at 100 Hz (50 fps), every third at 160 Hz (53 fps).
+// 0 is no limit, every paint comes and the encoder takes the newest. That one is asked for first; a compositor that
+// doesn't offer 0 takes the one up to 240. gpu: in a GPU buffer, in one of the reader's layouts
+static const struct spa_pod* md_scr_gnome_format(pipewire_ctx_t* ctx, struct spa_pod_builder* b, int gpu, int no_limit) {
+  struct spa_rectangle def_size = SPA_RECTANGLE(320, 240);
+  struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
+  struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
+  struct spa_fraction def_fps = SPA_FRACTION(25, 1);
+  struct spa_fraction min_fps = SPA_FRACTION(0, 1);
+  struct spa_fraction max_fps = SPA_FRACTION(1000, 1);
+  struct spa_fraction unlimited = SPA_FRACTION(0, 1);
+  struct spa_fraction max_rate = SPA_FRACTION(240, 1);
+  struct spa_fraction min_rate = SPA_FRACTION(1, 1);
+
+  struct spa_pod_frame f[2];
+  spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+  spa_pod_builder_add(b,
+    SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+    SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+    0);
+  if (gpu) {
+    // the reader imports B8G8R8A8: BGRx and BGRA only
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3,
+      SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
+  }
+  else {
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3,
+      SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBx), 0);
+  }
+  spa_pod_builder_add(b,
+    SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+    SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
+    0);
+  if (no_limit) {
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&unlimited), 0);
+  }
+  else {
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&max_rate, &min_rate, &max_rate), 0);
+  }
+  if (gpu) {
+    // a list for GNOME to pick from (it says which with DONT_FIXATE kept), then the picked one alone
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
+      SPA_POD_PROP_FLAG_MANDATORY | (ctx->fixed ? 0 : SPA_POD_PROP_FLAG_DONT_FIXATE));
+    if (ctx->fixed) {
+      spa_pod_builder_long(b, (int64_t)ctx->fixed_modifier);
+    }
+    else {
+      spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Enum, 0);
+      spa_pod_builder_long(b, (int64_t)ctx->modifiers[0]);
+      for (int i = 0; i < ctx->n_modifiers; ++i) {
+        spa_pod_builder_long(b, (int64_t)ctx->modifiers[i]);
+      }
+      spa_pod_builder_pop(b, &f[1]);
+    }
+  }
+  return (const struct spa_pod*)spa_pod_builder_pop(b, &f[0]);
+}
+
+// GPU buffers first while they are still wanted, memory after them
+static uint32_t md_scr_gnome_formats(pipewire_ctx_t* ctx, struct spa_pod_builder* b, const struct spa_pod** params) {
+  uint32_t n = 0;
+  int gpu = !ctx->dmabuf_off && ctx->n_modifiers > 0;
+  for (int pass = gpu ? 0 : 1; pass < 2; ++pass) {
+    params[n++] = md_scr_gnome_format(ctx, b, pass == 0, 1);
+    params[n++] = md_scr_gnome_format(ctx, b, pass == 0, 0);
+  }
+  return n;
+}
+
+// GPU frames did not work out: the formats are offered again without them, and frames come through memory
+static void md_scr_stop_dmabuf(pipewire_ctx_t* ctx, const char* why) {
+  if (ctx->dmabuf_off) {
+    return;
+  }
+  printf("capture: GPU frames from the desktop stopped (%s), copying through memory instead\n", why);
+  ctx->dmabuf_off = 1;
+  ctx->renegotiate = 1;
+}
+
 static int pipewire_init_stream(pipewire_ctx_t* ctx, uint32_t node_id) {
   if (!ctx) return -1;
 
@@ -1073,57 +1263,22 @@ static int pipewire_init_stream(pipewire_ctx_t* ctx, uint32_t node_id) {
 
   // Build format parameters based on desktop environment
   // GNOME gets two formats to choose from, the first it can take is used
-  const struct spa_pod* params[2];
+  // GNOME: GPU buffer formats first when wanted, then memory ones (md_scr_gnome_formats)
+  const struct spa_pod* params[4];
   uint32_t n_params = 1;
-  uint8_t buffer[2048];
+  uint8_t buffer[8192];
   struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
   if (is_gnome) {
-    // Use exact GNOME working parameters
-#ifdef MD_SCR_DEBUG_PRINTS
-    printf("Using GNOME-optimized format parameters\n");
-#endif
-    
-    struct spa_rectangle def_size = SPA_RECTANGLE(320, 240);
-    struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
-    struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
-
-    struct spa_fraction def_fps = SPA_FRACTION(25, 1);
-    struct spa_fraction min_fps = SPA_FRACTION(0, 1);
-    struct spa_fraction max_fps = SPA_FRACTION(1000, 1);
-    // GNOME sends a frame only when 1/maxFramerate has passed since the last one, and offers 0..60 (GNOME 50). 60
-    // lets only some paints through: every second at 100 Hz (50 fps), every third at 160 Hz (53 fps). 0 is no limit,
-    // every paint comes and the encoder takes the newest. That one is asked for first; a compositor that doesn't
-    // offer 0 takes the second format, up to 240
-    struct spa_fraction no_limit = SPA_FRACTION(0, 1);
-    struct spa_fraction max_rate = SPA_FRACTION(240, 1);
-    struct spa_fraction min_rate = SPA_FRACTION(1, 1);
-
-    params[0] = (const struct spa_pod*)spa_pod_builder_add_object(&b,
-      SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-      SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-      SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-      SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3,
-        SPA_VIDEO_FORMAT_BGRA,
-        SPA_VIDEO_FORMAT_BGRx,
-        SPA_VIDEO_FORMAT_RGBx),
-      SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
-      SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
-      SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&no_limit));
-    n_params = 2;
-
-    params[1] = (const struct spa_pod*)spa_pod_builder_add_object(&b,
-      SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-      SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-      SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-      SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3,
-        SPA_VIDEO_FORMAT_BGRA,
-        SPA_VIDEO_FORMAT_BGRx,
-        SPA_VIDEO_FORMAT_RGBx),
-      SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
-      SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps),
-      SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&max_rate, &min_rate, &max_rate));
-
+    // GPU frames when the program can read them (MD_SCR_dmabuf_reader), memory frames otherwise and as the fallback
+    ctx->is_gnome = 1;
+    if (MD_SCR_dmabuf_reader.modifiers && MD_SCR_dmabuf_reader.read) {
+      ctx->n_modifiers = MD_SCR_dmabuf_reader.modifiers(ctx->modifiers, 32);
+      if (ctx->n_modifiers < 0) {
+        ctx->n_modifiers = 0;
+      }
+    }
+    n_params = md_scr_gnome_formats(ctx, &b, params);
   } else {
     // Use flexible parameters for COSMIC and others
 #ifdef MD_SCR_DEBUG_PRINTS
@@ -1206,6 +1361,9 @@ static int pipewire_init_stream(pipewire_ctx_t* ctx, uint32_t node_id) {
 }
 
 static void pipewire_cleanup(pipewire_ctx_t* ctx) {
+  if (MD_SCR_dmabuf_reader.reset) {
+    MD_SCR_dmabuf_reader.reset();
+  }
   if (!ctx) return;
 
   if (ctx->frame_data) {
@@ -1466,6 +1624,17 @@ uint8_t* MD_SCR_read(MD_SCR_t* scr) {
     }
 #endif
 
+    // GPU frames gave up in a callback: the formats are offered again here, without them
+    if (scr->pw_ctx->renegotiate && scr->pw_ctx->stream) {
+      scr->pw_ctx->renegotiate = 0;
+      scr->pw_ctx->fixed = 0;
+      const struct spa_pod* params[4];
+      uint8_t buffer[8192];
+      struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+      uint32_t n = md_scr_gnome_formats(scr->pw_ctx, &b, params);
+      pw_stream_update_params(scr->pw_ctx->stream, params, n);
+    }
+
     int timeout = is_cosmic ? 2000 : 1000; // milliseconds
     int iterations = 0;
     int max_iterations = is_cosmic ? 200 : 100;
@@ -1522,6 +1691,10 @@ uint8_t* MD_SCR_read(MD_SCR_t* scr) {
       }
       
       if (!scr->pw_ctx->frame_ready) {
+        // GPU frames agreed on but none came for 3 reads (about 3 s): memory frames instead
+        if (scr->pw_ctx->dmabuf && scr->pw_ctx->dmabuf_frames == 0 && ++scr->pw_ctx->dmabuf_empty_reads >= 3) {
+          md_scr_stop_dmabuf(scr->pw_ctx, "no frame came");
+        }
         return NULL;
       }
     }
