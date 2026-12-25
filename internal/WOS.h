@@ -9,6 +9,9 @@
   #elif defined(__FreeBSD__)
     #define __platform_unix
     #define __platform_unix_freebsd
+  #elif defined(__EMSCRIPTEN__)
+    #define __platform_unix
+    #define __platform_unix_emscripten
   #elif defined(_WIN32) || defined(_WIN64)
     #define __platform_windows
   #elif defined(__bpf__) || defined(__BPF__) || defined(__BPF_CPU_VERSION__)

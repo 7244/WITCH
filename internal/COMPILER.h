@@ -237,7 +237,12 @@
 typedef float f32_t;
 typedef double f64_t;
 typedef long double f128_t;
-typedef CONCAT3(f, SYSTEM_BIT, _t) f_t;
+#if defined(__wasm__)
+  /* its pointers are 32 bit, its registers are not */
+  typedef f64_t f_t;
+#else
+  typedef CONCAT3(f, SYSTEM_BIT, _t) f_t;
+#endif
 
 #ifndef _memcpy_size_sum
   #define _memcpy_size_sum(dst, src, size) do{ \
@@ -440,7 +445,14 @@ static uintptr_t LOG(uintptr_t num, uint8_t base){
       __unreachable_or(); \
     }while(0)
 
-    #if defined(__compiler_gcc) || defined(__compiler_clang) || defined(__compiler_tinyc)
+    #if defined(__wasm__)
+      __attribute__((noreturn))
+      static
+      void
+      __simplest_abort(){
+        __builtin_trap();
+      }
+    #elif defined(__compiler_gcc) || defined(__compiler_clang) || defined(__compiler_tinyc)
       __attribute__((noreturn))
       __attribute((naked))
       static
@@ -482,6 +494,8 @@ static uintptr_t LOG(uintptr_t num, uint8_t base){
       #if defined(__compiler_clang) || defined(__compiler_gcc)
         #if defined(__x86_64__) || defined(__i386__)
           __builtin_ia32_pause();
+        #elif defined(__wasm__)
+          /* has none */
         #else
           #error ?
         #endif
