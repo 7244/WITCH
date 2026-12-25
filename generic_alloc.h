@@ -16,7 +16,7 @@
     return (void *)syscall6(
       #if defined(__i386__)
         __NR_mmap2,
-      #elif defined(__x86_64__)
+      #elif defined(__x86_64__) || defined(__aarch64__)
         __NR_mmap,
       #else
         #error ?

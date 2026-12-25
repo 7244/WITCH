@@ -1,5 +1,8 @@
 #include _WITCH_PATH(generic_alloc.h)
 
+/* TODO aarch64: TH_newthread_orphan does not exist there */
+#if !defined(__aarch64__)
+
 #if defined(__x86_64__)
   __attribute((naked))
   static sintptr_t _TH_newthread_orphan_entry(void *stack){
@@ -72,3 +75,5 @@ static sint32_t TH_newthread_orphan(void(*func)(void*), void *param){
 
   return _TH_newthread_orphan(stack);
 }
+
+#endif

@@ -30,6 +30,11 @@
       #define _syscall_h <asm/unistd.h>
     #endif
     #define _syscall_use_linux_ARM_EABI
+  #elif defined(__aarch64__)
+    #ifndef _syscall_h
+      #define _syscall_h <asm/unistd.h>
+    #endif
+    #define _syscall_use_linux_aarch64
   #else
     #error ?
   #endif
@@ -290,6 +295,99 @@
       : "=r" (_r)
       : "0" (nr), "r" (_p0), "r" (_p1), "r" (_p2), "r" (_p3), "r" (_p4), "r" (_p5)
       : "memory"
+    );
+    return _r;
+  }
+#elif defined(_syscall_use_linux_aarch64)
+  static inline sintptr_t syscall0(uintptr_t nr){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0");
+    __asm__ __volatile__(
+      "svc #0"
+      : "=r" (_r)
+      : "r" (_nr)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall1(uintptr_t nr, uintptr_t p0){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall2(uintptr_t nr, uintptr_t p0, uintptr_t p1){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    register uintptr_t _p1 __asm__("x1") = p1;
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr), "r" (_p1)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall3(uintptr_t nr, uintptr_t p0, uintptr_t p1, uintptr_t p2){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    register uintptr_t _p1 __asm__("x1") = p1;
+    register uintptr_t _p2 __asm__("x2") = p2;
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr), "r" (_p1), "r" (_p2)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall4(uintptr_t nr, uintptr_t p0, uintptr_t p1, uintptr_t p2, uintptr_t p3){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    register uintptr_t _p1 __asm__("x1") = p1;
+    register uintptr_t _p2 __asm__("x2") = p2;
+    register uintptr_t _p3 __asm__("x3") = p3;
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr), "r" (_p1), "r" (_p2), "r" (_p3)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall5(uintptr_t nr, uintptr_t p0, uintptr_t p1, uintptr_t p2, uintptr_t p3, uintptr_t p4){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    register uintptr_t _p1 __asm__("x1") = p1;
+    register uintptr_t _p2 __asm__("x2") = p2;
+    register uintptr_t _p3 __asm__("x3") = p3;
+    register uintptr_t _p4 __asm__("x4") = p4;
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr), "r" (_p1), "r" (_p2), "r" (_p3), "r" (_p4)
+      : "memory", "cc"
+    );
+    return _r;
+  }
+  static inline sintptr_t syscall6(uintptr_t nr, uintptr_t p0, uintptr_t p1, uintptr_t p2, uintptr_t p3, uintptr_t p4, uintptr_t p5){
+    register uintptr_t _nr __asm__("x8") = nr;
+    register sintptr_t _r __asm__("x0") = (sintptr_t)p0; /* also p0 */
+    register uintptr_t _p1 __asm__("x1") = p1;
+    register uintptr_t _p2 __asm__("x2") = p2;
+    register uintptr_t _p3 __asm__("x3") = p3;
+    register uintptr_t _p4 __asm__("x4") = p4;
+    register uintptr_t _p5 __asm__("x5") = p5;
+    __asm__ __volatile__(
+      "svc #0"
+      : "+r" (_r)
+      : "r" (_nr), "r" (_p1), "r" (_p2), "r" (_p3), "r" (_p4), "r" (_p5)
+      : "memory", "cc"
     );
     return _r;
   }

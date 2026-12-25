@@ -26,6 +26,11 @@
 static uint64_t T_rdtsc(void){
   #ifdef _MSC_VER
     return __rdtsc();
+  #elif defined(__aarch64__)
+    /* the virtual counter, readable from user space */
+    uint64_t x;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(x));
+    return x;
   #elif defined(__ARM_ARCH)
     #if __ARM_ARCH >= 6
       uint32_t pmccntr;

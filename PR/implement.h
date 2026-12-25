@@ -157,7 +157,12 @@ static void PR_abort(void){
       PR_PID_tp pid
     #endif
   ){
+    #if defined(__NR_fork)
     sint32_t r = syscall0(__NR_fork);
+    #else
+    /* clone with only SIGCHLD is fork */
+    sint32_t r = syscall5(__NR_clone, 17, 0, 0, 0, 0);
+    #endif
     if(r < 0){
       return r;
     }

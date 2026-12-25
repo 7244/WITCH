@@ -22,7 +22,7 @@
   #define W_OK 2
   #define X_OK 1
   #define F_OK 0
-  #if defined(__x86_64__)
+  #if defined(__x86_64__) || defined(__aarch64__)
     typedef struct stat IO_stat_t;
   #elif defined(__i386__)
     typedef struct stat64 IO_stat_t;
@@ -66,6 +66,9 @@ static sint32_t _IO_fd_get_internal(IO_fd_t *fd){
 static sint32_t IO_stat(const void *path, IO_stat_t *s){
   #ifdef __NR_stat64
     return syscall2(__NR_stat64, (uintptr_t)path, (uintptr_t)s);
+  #elif !defined(__NR_stat)
+    /* newer architectures only have the at calls. -100 is AT_FDCWD */
+    return syscall4(__NR_newfstatat, (uintptr_t)-100, (uintptr_t)path, (uintptr_t)s, 0);
   #else
     return syscall2(__NR_stat, (uintptr_t)path, (uintptr_t)s);
   #endif
@@ -113,7 +116,11 @@ static sint32_t IO_open(const void *path, uint32_t flag, IO_fd_t *fd){
   #if SYSTEM_BYTE < 8
     flag |= O_LARGEFILE;
   #endif
-  sint32_t r = syscall3(__NR_open, (uintptr_t)path, flag, __S_IREAD | __S_IWRITE);
+  #if defined(__NR_open)
+    sint32_t r = syscall3(__NR_open, (uintptr_t)path, flag, __S_IREAD | __S_IWRITE);
+  #else
+    sint32_t r = syscall4(__NR_openat, (uintptr_t)-100, (uintptr_t)path, flag, __S_IREAD | __S_IWRITE);
+  #endif
   if(r < 0){
     return r;
   }
@@ -273,7 +280,11 @@ static IO_off_t IO_sendfile(const IO_fd_t *in, const IO_fd_t *out, IO_off_t isiz
 }
 
 static sint32_t IO_rename(const void *src, const void *dst){
-  return syscall2(__NR_rename, (uintptr_t)src, (uintptr_t)dst);
+  #if defined(__NR_rename)
+    return syscall2(__NR_rename, (uintptr_t)src, (uintptr_t)dst);
+  #else
+    return syscall5(__NR_renameat2, (uintptr_t)-100, (uintptr_t)src, (uintptr_t)-100, (uintptr_t)dst, 0);
+  #endif
 }
 
 static int IO_epoll_create(int flags){
@@ -298,7 +309,11 @@ static void IO_munmap(void *addr, IO_size_t length){
 }
 
 static sintptr_t IO_readlink_cstr(const char *path, uint8_t *out, uintptr_t out_size){
-  return syscall3(__NR_readlink, (uintptr_t)path, (uintptr_t)out, out_size);
+  #if defined(__NR_readlink)
+    return syscall3(__NR_readlink, (uintptr_t)path, (uintptr_t)out, out_size);
+  #else
+    return syscall4(__NR_readlinkat, (uintptr_t)-100, (uintptr_t)path, (uintptr_t)out, out_size);
+  #endif
 }
 
 /* returns normalized path's length or negative as error. */

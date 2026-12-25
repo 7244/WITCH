@@ -46,7 +46,12 @@ typedef enum{
 #if defined(__platform_unix)
   static sint32_t IO_access(const char *path){
     #if defined(__platform_unix_linux)
-      return syscall2(__NR_access, (uintptr_t)path, F_OK);
+      #if defined(__NR_access)
+        return syscall2(__NR_access, (uintptr_t)path, F_OK);
+      #else
+        /* -100 is AT_FDCWD */
+        return syscall3(__NR_faccessat, (uintptr_t)-100, (uintptr_t)path, F_OK);
+      #endif
     #elif defined(__platform_unix_freebsd)
       return -syscall2_noerr(SYS_access, (uintptr_t)path, F_OK);
     #else

@@ -461,6 +461,8 @@ static uintptr_t LOG(uintptr_t num, uint8_t base){
         __asm__ __volatile__(
           #if defined(__i386__) || defined(__x86_64__)
             "ud2\n"
+          #elif defined(__aarch64__)
+            "brk #1\n"
           #else
             #error ?
           #endif
@@ -494,6 +496,8 @@ static uintptr_t LOG(uintptr_t num, uint8_t base){
       #if defined(__compiler_clang) || defined(__compiler_gcc)
         #if defined(__x86_64__) || defined(__i386__)
           __builtin_ia32_pause();
+        #elif defined(__aarch64__)
+          __asm__ __volatile__("yield" ::: "memory");
         #elif defined(__wasm__)
           /* has none */
         #else
