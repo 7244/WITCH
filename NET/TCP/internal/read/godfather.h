@@ -59,12 +59,16 @@ void _NET_TCP_GodFatherRead_evcb(EV_t *listener, EV_event_t *event, uint32_t evf
   NET_TCP_peer_t *peer = OFFSETLESS(event, NET_TCP_peer_t, event);
   if(evflag & EV_READ) do{
     NET_TCP_Queue_t Queue;
-    NET_TCP_read_loop(
+    NET_TCP_layerflag_t layerflag = NET_TCP_read_loop(
       peer,
       NET_TCP_GetReadQueuerReferenceFirst(peer),
       NET_TCP_QueueType_PeerEvent,
       &Queue
     );
+    if(layerflag & NET_TCP_EXT_PeerIsClosed_e){
+      /* peer is freed. evflag can have EV_WRITE too */
+      return;
+    }
   }while(0);
   if(evflag & EV_WRITE){
     _NET_TCP_write_godfather_queue(listener, peer);
