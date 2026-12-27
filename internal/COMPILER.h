@@ -237,12 +237,7 @@
 typedef float f32_t;
 typedef double f64_t;
 typedef long double f128_t;
-#if defined(__wasm__)
-  /* its pointers are 32 bit, its registers are not */
-  typedef f64_t f_t;
-#else
-  typedef CONCAT3(f, SYSTEM_BIT, _t) f_t;
-#endif
+typedef CONCAT3(f, SYSTEM_BIT, _t) f_t;
 
 #ifndef _memcpy_size_sum
   #define _memcpy_size_sum(dst, src, size) do{ \
