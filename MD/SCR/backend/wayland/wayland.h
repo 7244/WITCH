@@ -863,6 +863,8 @@ static void on_stream_param_changed(void* data, uint32_t id, const struct spa_po
   if (ctx->frame_data) {
     free(ctx->frame_data);
   }
+  // a frame of the old size not read yet is gone with its buffer
+  ctx->frame_ready = 0;
   ctx->frame_data = (uint8_t*)malloc(ctx->frame_size);
   if (!ctx->frame_data) {
     ctx->capture_failed = 1;
